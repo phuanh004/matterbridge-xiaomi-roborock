@@ -1,6 +1,6 @@
 import * as miio from 'node-miio';
 import { isCleaningState, isVacuum, type ErrorChangedEvent, type StateChangedEvent, type VacuumDevice } from 'node-miio';
-import { BehaviorSubject, distinct, exhaustMap, filter, Subject, type Subscription, takeUntil, timer } from 'rxjs';
+import { BehaviorSubject, distinctUntilChanged, exhaustMap, filter, Subject, type Subscription, takeUntil, timer } from 'rxjs';
 
 import type { ModelLogger } from '../utils/logger.ts';
 
@@ -18,7 +18,7 @@ export interface DeviceLocation {
 }
 
 /**
- * Looks for the robot again (in the Xiaomi Cloud), e.g. when its IP changed.
+ * Looks for the robot again (on the local network, or in the Xiaomi Cloud), e.g. when its IP changed.
  *
  * @param current Where the robot was
  * @returns Where it is now, or `undefined` if unknown
@@ -42,8 +42,10 @@ const RECONNECT_INTERVAL_MS = 10000; // 10s
 const CLOUD_GET_STATE_INTERVAL_MS = 30000; // 30s
 /** Consecutive failed state requests before looking for the robot again (~1.5 minutes) */
 const FAILED_POLLS_BEFORE_LOCATING = 9;
-/** Don't ask the Xiaomi Cloud more often than this (e.g. while the robot is unplugged) */
+/** Don't look for the robot more often than this (e.g. while it's unplugged) */
 const LOCATE_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+/** While the robot doesn't answer, log it again this often */
+const UNREACHABLE_REMINDER_MS = 60 * 60 * 1000; // 1 hour
 
 export class DeviceManager {
   private readonly internalDevice$ = new BehaviorSubject<VacuumDevice | undefined>(undefined);
@@ -56,20 +58,23 @@ export class DeviceManager {
   /** How the robot was reached on the last poll (with the Xiaomi Cloud fallback) */
   private transport?: 'local' | 'cloud';
   private lastPollAt = 0;
+  /** When the last unreachable error was logged. Undefined while the robot answers. */
+  private unreachableLoggedAt?: number;
 
   private readonly internalErrorChanged$ = new Subject<ErrorChangedEvent>();
   private readonly internalStateChanged$ = new Subject<StateChangedEvent>();
   private readonly stop$ = new Subject<void>();
-  public readonly errorChanged$ = this.internalErrorChanged$.pipe(distinct());
+  public readonly errorChanged$ = this.internalErrorChanged$.pipe(distinctUntilChanged((a, b) => a?.id === b?.id));
   public readonly stateChanged$ = this.internalStateChanged$.asObservable();
   public readonly deviceConnected$ = this.internalDevice$.pipe(filter(Boolean));
 
   private connectingPromise: Promise<void> | null = null;
-  private connectRetry = setTimeout(() => void 0, 100); // Noop timeout only to initialise the property
+  private connectRetry?: NodeJS.Timeout;
+  private stopped = false;
   constructor(
     private readonly log: ModelLogger,
     config: DeviceManagerConfig,
-    /** Finds the robot again when it stops answering (with the `cloud` option) */
+    /** Finds the robot again when it stops answering */
     private readonly locate?: DeviceLocator,
     /** Goes through the Xiaomi Cloud when the robot doesn't answer locally (with the `cloud` option) */
     private readonly cloudFallback?: CloudFallbackProvider,
@@ -123,13 +128,16 @@ export class DeviceManager {
       return;
     }
     if (!device) {
-      this.log.error(`${callingMethod} | No vacuum cleaner is discovered yet.`);
+      this.logUnreachable(`${callingMethod} | No vacuum cleaner is discovered yet.`);
     }
-    this.log.info(`INF ensureDevice | ${this.model} | The socket was destroyed or not initialised, initialising the device`);
+    this.log[this.unreachableLoggedAt === undefined ? 'info' : 'debug'](`INF ensureDevice | ${this.model} | The socket was destroyed or not initialised, initialising the device`);
     await this.connect();
   }
 
   public stop() {
+    this.stopped = true;
+    clearTimeout(this.connectRetry);
+    this.polling?.unsubscribe();
     this.internalStateChanged$.complete();
     this.internalErrorChanged$.complete();
     this.stop$.next();
@@ -144,8 +152,9 @@ export class DeviceManager {
       this.connectingPromise = this.initializeDevice().catch(async (error) => {
         // Maybe it's somewhere else now (new IP), or it has a new token (its Wi-Fi was reset)
         const moved = await this.relocate();
-        this.log.error(`ERR connect | miio.device, next try ${moved ? 'now, at its new location' : 'in 10 seconds'} | ${error}`);
+        this.logUnreachable(`ERR connect | miio.device, next try ${moved ? 'now, at its new location' : 'in 10 seconds'} | ${error}`);
         clearTimeout(this.connectRetry);
+        if (this.stopped) throw error;
         // Using setTimeout instead of holding the promise. This way we'll keep retrying but not holding the other actions
         // oxlint-disable-next-line promise/no-nesting
         this.connectRetry = setTimeout(() => this.connect().catch(() => {}), moved ? 0 : RECONNECT_INTERVAL_MS);
@@ -211,8 +220,16 @@ export class DeviceManager {
     });
     const device = await miio.device({ address: this.ip, token: this.token, logger: miioLogger, ...(cloud && { cloud }) });
 
+    if (this.stopped) {
+      device?.destroy();
+      return;
+    }
+
     if (isVacuum(device)) {
+      const previous = this.internalDevice$.value;
       this.internalDevice$.next(device);
+      // Otherwise its socket stays open, and its events still come through
+      if (previous !== device) previous?.destroy();
 
       this.log.setModel(this.model);
 
@@ -273,6 +290,7 @@ export class DeviceManager {
       await this.device.poll();
       const state = await this.device.state();
       this.failedPolls = 0;
+      this.logReachable();
       this.reportTransport();
       this.log.debug(`DEB getState | ${this.model} | State ${JSON.stringify(state)} | Props ${JSON.stringify(this.device.properties)}`);
 
@@ -286,8 +304,33 @@ export class DeviceManager {
 
       Object.entries(this.device.properties).forEach(([key, value]) => this.internalStateChanged$.next({ key, value }));
     } catch (err) {
-      this.log.error(`getState | ${err}`, err);
+      this.logUnreachable(`getState | ${err}`, err);
       await this.reconnectIfMoved();
     }
+  }
+
+  /**
+   * Logs the first failure in full, then one line per hour: an unplugged robot fails every 10 seconds.
+   *
+   * @param {string} message The log message
+   * @param {unknown[]} details Extra details, only logged with the first failure
+   */
+  private logUnreachable(message: string, ...details: unknown[]) {
+    const now = Date.now();
+    if (this.unreachableLoggedAt === undefined) {
+      this.log.error(message, ...details);
+    } else if (now - this.unreachableLoggedAt >= UNREACHABLE_REMINDER_MS) {
+      this.log.error(`${message} | Still unreachable, retrying every 10 seconds`);
+    } else {
+      this.log.debug(message);
+      return;
+    }
+    this.unreachableLoggedAt = now;
+  }
+
+  private logReachable() {
+    if (this.unreachableLoggedAt === undefined) return;
+    this.unreachableLoggedAt = undefined;
+    this.log.info(`STA getState | ${this.model} | The robot answers again`);
   }
 }

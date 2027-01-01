@@ -257,6 +257,114 @@ describe('DeviceManager', () => {
     });
   });
 
+  describe('unreachable robot', () => {
+    let deviceManager: IDeviceManager;
+
+    beforeEach(async () => {
+      vi.clearAllMocks();
+      vi.useFakeTimers();
+      miio.device.matches.mockReturnValue(true);
+      miio.device.property.mockReturnValue('charging');
+      miio.device.state.mockResolvedValue({});
+      miio.device.properties = {};
+      deviceManager = new DeviceManager(log, { ip: '192.168.0.1', token: 'token' });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    afterEach(() => {
+      deviceManager.stop();
+      vi.useRealTimers();
+      miioMock.device.mockImplementation(async () => miio.device);
+      miio.device.poll.mockResolvedValue(undefined);
+    });
+
+    test('logs the first failure, then once per hour, and again after recovering', async () => {
+      miio.device.poll.mockRejectedValue(new Error('timeout'));
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(log.error).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(60 * 60_000);
+      expect(log.error).toHaveBeenCalledTimes(2);
+
+      miio.device.poll.mockResolvedValue(undefined);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(log.info).toHaveBeenCalledWith('STA getState | test-model | The robot answers again');
+      miio.device.poll.mockRejectedValue(new Error('timeout'));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(log.error).toHaveBeenCalledTimes(3);
+    });
+
+    test('stays quiet while it cannot reconnect', async () => {
+      miioMock.device.mockRejectedValue(new Error('timeout'));
+      const connected = vi.spyOn(miio.device, 'connected', 'get').mockReturnValue(false);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      connected.mockRestore();
+      expect(log.error).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('stop and reconnect', () => {
+    let deviceManager: IDeviceManager;
+
+    beforeEach(() => {
+      vi.clearAllMocks();
+      vi.useFakeTimers();
+      miio.device.matches.mockReturnValue(true);
+      miio.device.property.mockReturnValue('charging');
+      miio.device.state.mockResolvedValue({});
+      miio.device.properties = {};
+    });
+
+    afterEach(() => {
+      deviceManager.stop();
+      vi.useRealTimers();
+      miioMock.device.mockImplementation(async () => miio.device);
+    });
+
+    test('stops retrying once stopped', async () => {
+      miioMock.device.mockRejectedValue(new Error('timeout'));
+      deviceManager = new DeviceManager(log, { ip: '192.168.0.1', token: 'token' });
+      await vi.advanceTimersByTimeAsync(0);
+      deviceManager.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(miioMock.device).toHaveBeenCalledTimes(1);
+    });
+
+    test('drops a robot that connects after being stopped', async () => {
+      let connected = (_device: typeof miio.device) => {};
+      miioMock.device.mockImplementation(async () => new Promise<typeof miio.device>((resolve) => (connected = resolve)));
+      deviceManager = new DeviceManager(log, { ip: '192.168.0.1', token: 'token' });
+      await vi.advanceTimersByTimeAsync(0);
+      deviceManager.stop();
+      connected(miio.device);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(miio.device.destroy).toHaveBeenCalledTimes(1);
+      expect(miio.device.poll).not.toHaveBeenCalled();
+    });
+
+    test('destroys the previous connection when reconnecting', async () => {
+      const previous = Object.create(miio.device, { destroy: { value: vi.fn() } });
+      miioMock.device.mockImplementationOnce(async () => previous);
+      deviceManager = new DeviceManager(log, { ip: '192.168.0.1', token: 'token' });
+      await vi.advanceTimersByTimeAsync(0);
+      // @ts-expect-error `connect` is a private method
+      await deviceManager.connect();
+      expect(previous.destroy).toHaveBeenCalledTimes(1);
+      expect(deviceManager.device).toBe(miio.device);
+    });
+
+    test('reports an error again after it was cleared, but not on every poll', async () => {
+      deviceManager = new DeviceManager(log, { ip: '192.168.0.1', token: 'token' });
+      const seen: unknown[] = [];
+      deviceManager.errorChanged$.subscribe((error) => seen.push(error?.id));
+      const full = () => ({ id: 'bin-full', description: 'Bin full' });
+      for (const error of [full(), full(), null, full(), null]) {
+        miio.device.state.mockResolvedValueOnce({ error });
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      expect(seen.filter((id, i) => i > 0 || id)).toEqual(['bin-full', undefined, 'bin-full', undefined]);
+    });
+  });
+
   describe('Xiaomi Cloud fallback (UDP blocked)', () => {
     let deviceManager: IDeviceManager;
     const cloudOptions = { cloud: { call: vi.fn() }, server: 'de', did: '123456', model: 'roborock.vacuum.s5' };
