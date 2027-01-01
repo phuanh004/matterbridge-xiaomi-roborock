@@ -9,6 +9,7 @@ import type { ModelDefinition } from './models/types.js';
 import type { CloudService } from './services/cloud_service.js';
 import { applyConfigDefaults, type Config } from './services/config_service.js';
 import { DeviceManager } from './services/device_manager.js';
+import { locateOnNetwork } from './services/local_locator.js';
 import { buildCleanModePresets } from './utils/clean_mode_presets.js';
 import { findSpeedModes, isSupportedLevel, resolveSpeedModes } from './utils/find_speed_modes.js';
 import { getLogger, type ModelLogger } from './utils/logger.js';
@@ -150,7 +151,7 @@ export class VacuumDeviceAccessory {
     this.deviceManager = new DeviceManager(
       this.log,
       this.config,
-      cloudService && ((current) => cloudService.locate({ did: this.config.did, ...current }, { fresh: true })),
+      async (current) => (await locateOnNetwork(current)) ?? (await cloudService?.locate({ did: this.config.did, ...current }, { fresh: true })),
       cloudService && ((current) => cloudService.fallbackFor({ did: this.config.did, ...current })),
     );
   }

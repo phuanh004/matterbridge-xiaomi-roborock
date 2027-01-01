@@ -36,6 +36,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Next] - ??
 
+### Added
+
+- **Robots that change IP, without the Xiaomi Cloud**: when a robot stops answering, the plugin looks for it on the local network with its token, and connects to it at its new IP.
+
+### Changed
+
+- **Fewer logs while a robot is unreachable**: the first failure is logged in full, then one line per hour, instead of an error every 10 seconds.
+
+### Fixed
+
+- **Errors cleared only once**: after a first error was cleared, later ones stayed on in the controllers.
+- **Connections left behind**: reconnecting closes the previous connection, and nothing keeps retrying once the plugin stops.
+
 ## [v0.16.1] - 2026-12-23
 
 ### Fixed
